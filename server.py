@@ -17,10 +17,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 # ─────────────────────────────────────────────
-# Config
+# Config — reads from environment variables
+# Set these in docker-compose.yml or your hosting platform
 # ─────────────────────────────────────────────
-VIDEO_SECRET     = "ason23sjldfi__43#clsjsfjs"
-ENCRYPT_API_KEY  = "ason23sjldfi__43#clsjsfjs"
+VIDEO_SECRET    = os.environ.get("VIDEO_SECRET",    "ason23sjldfi__43#clsjsfjs")
+ENCRYPT_API_KEY = os.environ.get("ENCRYPT_API_KEY", "ason23sjldfi__43#clsjsfjs")
 
 app = FastAPI(title="HLS Video Streamer")
 
@@ -44,7 +45,6 @@ def derive_key(secret: str) -> bytes:
 
 
 def encrypt_url(url: str) -> str:
-    """Encrypt any URL → base64url token."""
     key        = derive_key(VIDEO_SECRET)
     iv         = secrets.token_bytes(12)
     ciphertext = AESGCM(key).encrypt(iv, url.encode("utf-8"), None)
@@ -52,30 +52,21 @@ def encrypt_url(url: str) -> str:
 
 
 def decrypt_url(token: str) -> str:
-    """Decrypt a token → original URL."""
-    # strip optional .m3u8 suffix
     if token.endswith(".m3u8"):
         token = token[:-5]
-
-    # restore base64 padding
     pad = 4 - len(token) % 4
     if pad != 4:
         token += "=" * pad
-
     data = base64.urlsafe_b64decode(token)
-
     if len(data) < 13:
         raise ValueError("Token too short")
-
     iv         = data[:12]
     ciphertext = data[12:]
     key        = derive_key(VIDEO_SECRET)
-
     try:
         plaintext = AESGCM(key).decrypt(iv, ciphertext, None)
     except Exception:
         raise ValueError("Decryption failed — wrong secret or tampered token")
-
     return plaintext.decode("utf-8")
 
 
@@ -90,13 +81,11 @@ def stream_id_for_url(url: str) -> str:
 def convert_to_hls(video_url: str, out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     m3u8_path = out_dir / "index.m3u8"
-
     if m3u8_path.exists():
-        return  # already converted, use cache
+        return
 
     parsed  = urlparse(video_url)
     referer = f"{parsed.scheme}://{parsed.netloc}/"
-
     headers = (
         "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -106,7 +95,6 @@ def convert_to_hls(video_url: str, out_dir: Path):
         "Accept-Language: en-US,en;q=0.9\r\n"
         "Connection: keep-alive\r\n"
     )
-
     cmd = [
         "ffmpeg", "-y",
         "-headers", headers,
@@ -159,20 +147,12 @@ async def root():
 
 @app.post("/encrypt", response_model=EncryptResponse)
 async def encrypt_endpoint(body: EncryptRequest):
-    """
-    POST /encrypt
-    Body: { "url": "https://example.com/video.mp4", "api_key": "..." }
-    Returns: { "token": "...", "stream_url": "/fast_stream?token=XXX.m3u8" }
-    Call this from your backend — never expose to users directly.
-    """
     if body.api_key != ENCRYPT_API_KEY:
         raise HTTPException(403, "Invalid API key")
     if not body.url.startswith("http"):
         raise HTTPException(400, "Invalid URL")
-
     token      = encrypt_url(body.url)
     stream_url = f"/fast_stream?token={token}.m3u8"
-
     return EncryptResponse(token=token, stream_url=stream_url)
 
 
@@ -181,40 +161,30 @@ async def encrypt_endpoint(body: EncryptRequest):
 @app.get("/fast_stream")
 @app.get("/stream")
 async def fast_stream(token: str = Query(...)):
-    """
-    Decrypt token → convert to HLS → return .m3u8 playlist.
-    Safe to expose to users — real URL stays hidden.
-    """
     try:
         video_url = decrypt_url(token)
     except ValueError as e:
         raise HTTPException(400, f"Invalid token: {e}")
-
     parsed = urlparse(video_url)
     if not parsed.scheme.startswith("http"):
         raise HTTPException(400, "Decrypted value is not a valid URL")
-
     stream_id = stream_id_for_url(video_url)
     out_dir   = HLS_DIR / stream_id
     m3u8_path = out_dir / "index.m3u8"
-
     if not m3u8_path.exists():
         try:
             loop = asyncio.get_event_loop()
             await loop.run_in_executor(None, convert_to_hls, video_url, out_dir)
         except subprocess.CalledProcessError as e:
             raise HTTPException(500, f"ffmpeg error: {e.stderr.decode()}")
-
     if not m3u8_path.exists():
         raise HTTPException(500, "Conversion failed")
-
     content = m3u8_path.read_text()
     content = re.sub(
         r"(seg\d+\.ts)",
         lambda m: f"/segments/{stream_id}/{m.group(1)}",
         content
     )
-
     return Response(
         content=content,
         media_type="application/vnd.apple.mpegurl",
@@ -230,11 +200,9 @@ async def serve_segment(stream_id: str, filename: str):
         raise HTTPException(400, "Invalid segment name")
     if not re.match(r"^[a-f0-9]{32}$", stream_id):
         raise HTTPException(400, "Invalid stream id")
-
     seg_path = HLS_DIR / stream_id / filename
     if not seg_path.exists():
         raise HTTPException(404, "Segment not found")
-
     return FileResponse(
         str(seg_path),
         media_type="video/mp2t",
@@ -256,20 +224,12 @@ async def stream_status(stream_id: str):
 
 @app.post("/encrypt-image", response_model=EncryptImageResponse)
 async def encrypt_image_endpoint(body: EncryptImageRequest):
-    """
-    POST /encrypt-image
-    Body: { "url": "https://example.com/image.jpg", "api_key": "..." }
-    Returns: { "token": "...", "image_url": "/image?token=XXX" }
-    Call this from your backend — never expose to users directly.
-    """
     if body.api_key != ENCRYPT_API_KEY:
         raise HTTPException(403, "Invalid API key")
     if not body.url.startswith("http"):
         raise HTTPException(400, "Invalid URL")
-
     token     = encrypt_url(body.url)
     image_url = f"/image?token={token}"
-
     return EncryptImageResponse(token=token, image_url=image_url)
 
 
@@ -277,19 +237,13 @@ async def encrypt_image_endpoint(body: EncryptImageRequest):
 
 @app.get("/image")
 async def serve_image(token: str = Query(...)):
-    """
-    Decrypt token → fetch real image → serve to user.
-    User never sees the real image URL.
-    """
     try:
         image_url = decrypt_url(token)
     except ValueError as e:
         raise HTTPException(400, f"Invalid token: {e}")
-
     parsed = urlparse(image_url)
     if not parsed.scheme.startswith("http"):
         raise HTTPException(400, "Decrypted value is not a valid URL")
-
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30) as client:
             resp = await client.get(image_url, headers={
@@ -298,9 +252,7 @@ async def serve_image(token: str = Query(...)):
             })
             if resp.status_code != 200:
                 raise HTTPException(502, f"Could not fetch image: {resp.status_code}")
-
             content_type = resp.headers.get("content-type", "image/jpeg")
-
             return Response(
                 content=resp.content,
                 media_type=content_type,

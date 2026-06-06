@@ -1,0 +1,16 @@
+version: "3.8"
+
+services:
+  hls-streamer:
+    build: .
+    ports:
+      - "7860:7860"
+    environment:
+      - VIDEO_SECRET=ason23sjldfi__43#clsjsfjs
+      - ENCRYPT_API_KEY=ason23sjldfi__43#clsjsfjs
+    restart: unless-stopped
+    volumes:
+      - hls_cache:/tmp/hls_streams
+
+volumes:
+  hls_cache:
